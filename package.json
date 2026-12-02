@@ -62,7 +62,7 @@
     "@loopback/rest-explorer": "^9.0.0",
     "@loopback/service-proxy": "^9.0.0",
     "@types/lodash": "^4.17.0",
-    "i18next": "^25.7.3",
+    "i18next": "^27.2.10",
     "lodash": "^4.18.0",
     "loopback-connector-mongodb": "^8.0.0",
     "map-keys-deep-lodash": "^1.2.3",
