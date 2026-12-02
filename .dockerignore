@@ -3,3 +3,6 @@ npm-debug.log
 /dist
 # Cache used by TypeScript's incremental build
 *.tsbuildinfo
+# Local environment files with secrets — never bake into image
+dev.env
+*.env
