@@ -559,19 +559,29 @@ GET /lists?filter[fields][_id]=false&filter[fields][title]=false
 
 You can use this to reduce payload size or limit data exposure. See [2. Field Selection with Arbitrary Fields](#2-field-selection-with-arbitrary-fields) for the limitation with the arbitrary fields.
 
-**Mandatory `_kind` Field Inclusion**
+**Mandatory Field Inclusion**
 
-Regardless of the fields specified in `filter[fields]`, the `_kind` field will always be present in API responses for every resource. This is a core security and consistency constraint enforced by the service to ensure reliable identification of data variants, support schema validation, and enable gateway-based access control.
+Certain fields are always present in API responses regardless of the `filter[fields]` selection requested:
 
-This requirement applies not only to primary resources, but also to any related records included via `filter[include]` and to any referenced objects resolved through lookups (`filter[lookup]`). Even if `_kind` is explicitly excluded in the field selection, it will be included in the response for all such resources.
+- **`_kind`** — Always included for every resource (primary, included, and looked-up). This is a core consistency constraint that enables reliable identification of data variants, schema validation, and gateway-based access control. Even if `_kind` is explicitly excluded in the field selection, it will be present in the response.
+
+- **`_recordType`** — Always injected into every response record as a virtual field. It is never stored in the database, so it cannot be projected away at the query level; it is added by the service after the query runs.
+
+- **`_entityId` / `_listId`** (reaction records only) — When reactions are included via `filter[include]`, the foreign key that links each reaction to its parent resource (`_entityId` for entity reactions, `_listId` for list reactions) is always present in the included reaction objects. This field is required internally to correctly group reactions by their parent and cannot be excluded via `filter[include][*][scope][fields]`.
+
+- **`_id`** — Always included for any record resolved through `filter[lookup]`. The lookup resolution requires the record's own ID to match references and build the response.
 
 **Examples:**
 
 ```http
-GET /entities?filter[fields][name]=true&filter[fields][_kind]=false   # _kind will still be present
-GET /lists?filter[fields][title]=true&filter[fields][_kind]=false     # _kind will still be present
-GET /entities?filter[include][0][relation]=_reactions&filter[include][0][scope][fields][type]=true&filter[include][0][scope][fields][_kind]=false   # _kind will still be present in included reactions
-GET /entities?filter[lookup][0][prop]=supplierCompany&filter[lookup][0][scope][fields][name]=true&filter[lookup][0][scope][fields][_kind]=false   # _kind will still be present in looked-up supplierCompany
+GET /entities?filter[fields][name]=true&filter[fields][_kind]=false
+# _kind will still be present
+
+GET /entities?filter[include][0][relation]=_reactions&filter[include][0][scope][fields][_kind]=false
+# _kind and _entityId will still be present in included reactions
+
+GET /entities?filter[lookup][0][prop]=supplierCompany&filter[lookup][0][scope][fields][name]=true&filter[lookup][0][scope][fields][_kind]=false
+# _kind and _id will still be present in looked-up supplierCompany
 ```
 
 #### `filter[include]` — Related Models
@@ -1371,6 +1381,9 @@ Here are the list of common field names.
 | **_viewerUsersCount**    | A number field keeps the number of items in viewerUsers array. Facilitates querying records with no-viewers with allowing queries like: `/lists?filter[where][_viewerUsersCount]=0`                                                                                                                                                                                                                                                                             |
 | **_viewerGroupsCount**   | A number field keeps the number of items in viewerGroups array. Facilitates querying records with no-viewers with allowing queries like: `/lists?filter[where][_viewerGroupsCount]=0`                                                                                                                                                                                                                                                                           |
 | **_parentsCount**        | A number field keeps the number of parents of the record. Facilitates retrieving only parents by this usage: `/entities?filter[where][_parentsCount]=0`                                                                                                                                                                                                                                                                                                         |
+| **_parents**             | An array of parent URIs. Clients can supply it in single-record write bodies (`POST`, `PATCH`, `PUT`). The server keeps the parent's `_children` array in sync automatically. Always included in responses. |
+| **_children**            | A server-managed array of child URIs. Automatically maintained when children are created via `POST /{id}/children` or when `_parents` is supplied in any single-record write. Read-only — clients cannot write this field. Always included in responses for forward traversal. |
+| **_childrenCount**       | A hidden, server-managed integer that mirrors `_children.length`. Maintained via atomic `$inc`/`$dec` operations. Never returned in responses. Powers a future `leaves` set filter. |
 | **_createdBy**           | Id of the user who created the record. Gateway *may* allow caller to modify this field. By default only admin users can modify this field.                                                                                                                                                                                                                                                                                                                      |
 | **_createdDateTime**    | A date time object automatically filled with the datetime of entity create operation. Gateway *may* allow caller to modify this field. By default only admin users can modify this field.                                                                                                                                                                                                                                                                       |
 | **_lastUpdatedDateTime** | A date time object automatically filled with the datetime of any entity update operation. Gateway *may* allow caller to modify this field. By default only admin users can modify this field.                                                                                                                                                                                                                                                                   |
@@ -1382,13 +1395,13 @@ Here are the list of common field names.
 
 **(\*)** Required fields
 
-**Strictly Managed Fields**: `_version`, `_idempotencyKey`, `_parentsCount`,  `_viewerUsersCount`, `_viewerGroupsCount`, `_ownerUsersCount` and `_ownerGroupsCount` fields are calculated at the application logic no matter what value is sent by the caller.  
+**Strictly Managed Fields**: `_version`, `_idempotencyKey`, `_parentsCount`, `_childrenCount`, `_viewerUsersCount`, `_viewerGroupsCount`, `_ownerUsersCount` and `_ownerGroupsCount` fields are calculated at the application logic no matter what value is sent by the caller.
 
 **Fields Set by Application when Empty**: `_kind`, `_visibility`, `_validFromDateTime`, `_slug`, `_createdDateTime` and `_lastUpdatedDateTime` are calculated at the application logic if it is not specified in the request body. entity-persistence-gateway decides if user is authorized to send these fields by evaluating authorization policies.   
 
 **Gateway Managed Fields**: `_viewerUsers`, `_viewerGroups`, `_ownerUsers`, `_ownerGroups`, `_createdBy`, `_createdDateTime`, `_lastUpdatedBy`, `_lastUpdatedDateTime`, `_validFromDateTime` fields *may* be modified by entity-persistence-gateway. Gateway decides whether it accepts the given value, modifies it, or allows the caller to modify it by evaluating security policies.
 
-**Always Hidden Fields**: `_parentsCount`, `_ownerUsersCount`, `_ownerGroupsCount`, `_viewerUsersCount`, `_viewerGroupsCount` and `_idempotencyKey` fields are hidden from the caller in the response. Yet, these fields can be used while querying records. Gateway decides if caller is authorized to read and query by these fields by evaluating security policies.
+**Always Hidden Fields**: `_parentsCount`, `_childrenCount`, `_ownerUsersCount`, `_ownerGroupsCount`, `_viewerUsersCount`, `_viewerGroupsCount` and `_idempotencyKey` fields are hidden from the caller in the response. Yet, these fields can be used while querying records. Gateway decides if caller is authorized to read and query by these fields by evaluating security policies.
 
 **Immutable Fields**: The `_id`, and `_kind` fields are immutable and cannot be changed after record creation. This constraint is enforced because many system configurations and data integrity rules are based on the `_kind` value. Changing the `_kind` of an existing record could lead to inconsistencies in uniqueness constraints, validation rules, visibility settings, and other kind-specific configurations. Any attempt to modify the `_kind` field during update or replace operations will result in a 422 error (Unprocessable Entity) with the code `IMMUTABLE-ENTITY-KIND`.
 
@@ -1902,6 +1915,11 @@ Both uniqueness and record-limit enforcement follow a **check-then-act** pattern
 **Mitigation:** Deploy `entity-persistence-cache` (EPC) in the topology. EPC acquires a Redis distributed lock keyed on the interpolated uniqueness/limit scope before forwarding each write to EPS, serialising concurrent requests that share the same logical key. For uniqueness rules, locking is always applied (no configuration needed). For record-limit rules with wide or global scopes (no interpolatable fields), set `"enforceSerialisation": true` on the rule to opt into global lock serialisation — or accept best-effort behaviour for soft quotas where a small overshoot is tolerable.
 
 For scalar uniqueness rules (e.g. `(_kind, _slug)`), a MongoDB unique index provides an atomic backstop. EPS translates `E11000 duplicate key` errors into HTTP 409 responses (see `UNIQUENESS-VIOLATION` in the [Error Codes Reference](#error-codes-reference)).
+
+### 6. `_parents` cannot be set in bulk PATCH operations
+
+When performing a bulk `PATCH /{segment}` (updateAll) request, the `_parents` field is excluded from the request body. The server cannot guarantee bidirectional consistency between `_children` on parent records and `_parents` on child records when updating an unbounded number of records without per-record pre-fetches. Any `_parents` value supplied in a bulk PATCH body is silently ignored. Use single-record `PATCH /{id}` or `PUT /{id}` to update hierarchy relationships.
+
 
 # References
 

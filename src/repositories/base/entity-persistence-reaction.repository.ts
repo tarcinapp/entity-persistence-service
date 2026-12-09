@@ -10,6 +10,7 @@ import type {
 } from '@loopback/repository';
 import _ from 'lodash';
 import { EntityPersistenceBaseRepository } from './entity-persistence-base.repository';
+import { IDEMPOTENCY_EXCLUDED_FIELDS } from '../../models/base-types/unmodifiable-common-fields';
 import type {
   KindConfigurationReader,
 } from '../../extensions';
@@ -153,8 +154,9 @@ export abstract class EntityPersistenceReactionRepository<
       limit: Math.min(limit, this.getResponseLimit()),
     };
 
-    // Ensure _kind is always included
+    // Ensure _kind and the foreign key are always included
     filter = this.forceKindInclusion(filter);
+    filter = this.forceSourceIdInclusion(filter);
 
     this.loggingService.info(
       `${this.reactionTypeName}Repository.find - Modified filter:`,
@@ -373,6 +375,13 @@ export abstract class EntityPersistenceReactionRepository<
       }
     }
 
+    // Capture _parents before enrichment (modifyDataForCreation may mutate data)
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const newParents: string[] = Array.isArray((data as any)._parents)
+      ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        [...(data as any)._parents]
+      : [];
+
     const modifiedData = await this.modifyDataForCreation(data);
 
     if (idempotencyKey) {
@@ -385,7 +394,15 @@ export abstract class EntityPersistenceReactionRepository<
       options,
     );
     const created = await super.create(validatedData, options);
-    return this.injectRecordType(created);
+    const result = this.injectRecordType(created);
+
+    if (newParents.length > 0) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const recordUri = this.buildParentUri((result as any)._id as string);
+      await this.syncParentChildReferences(recordUri, [], newParents, options);
+    }
+
+    return result;
   }
 
   /**
@@ -461,6 +478,13 @@ export abstract class EntityPersistenceReactionRepository<
     data: DataObject<E>,
     options?: Options,
   ): Promise<void> {
+    // Capture _parents before modifyDataForUpdate sanitizes data
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const newParents: string[] | undefined = Array.isArray((data as any)._parents)
+      ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        [...(data as any)._parents]
+      : undefined;
+
     const { data: modifiedData, existingData } = await this.modifyDataForUpdate(
       id as string,
       data,
@@ -474,7 +498,18 @@ export abstract class EntityPersistenceReactionRepository<
       options,
     );
 
-    return super.updateById(id as IdType, validatedData, options);
+    await super.updateById(id as IdType, validatedData, options);
+
+    if (newParents !== undefined) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const recordUri = this.buildParentUri(id as string);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const oldParents: string[] = Array.isArray((existingData as any)._parents)
+        ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (existingData as any)._parents
+        : [];
+      await this.syncParentChildReferences(recordUri, oldParents, newParents, options);
+    }
   }
 
   /**
@@ -485,6 +520,13 @@ export abstract class EntityPersistenceReactionRepository<
     data: DataObject<E>,
     options?: Options,
   ): Promise<void> {
+    // Capture _parents before modifyDataForUpdate sanitizes data
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const newParents: string[] | undefined = Array.isArray((data as any)._parents)
+      ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        [...(data as any)._parents]
+      : undefined;
+
     const { data: modifiedData, existingData } = await this.modifyDataForUpdate(
       id as string,
       data,
@@ -497,7 +539,18 @@ export abstract class EntityPersistenceReactionRepository<
       options,
     );
 
-    return super.replaceById(id as IdType, validatedData, options);
+    await super.replaceById(id as IdType, validatedData, options);
+
+    if (newParents !== undefined) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const recordUri = this.buildParentUri(id as string);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const oldParents: string[] = Array.isArray((existingData as any)._parents)
+        ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (existingData as any)._parents
+        : [];
+      await this.syncParentChildReferences(recordUri, oldParents, newParents, options);
+    }
   }
 
   /**
@@ -728,6 +781,7 @@ export abstract class EntityPersistenceReactionRepository<
     // Verify existence first
     await this.findById(id, undefined, options);
 
+    await this.cleanupHierarchyReferences(id as string, options);
     return super.deleteById(id, options);
   }
 
@@ -742,7 +796,52 @@ export abstract class EntityPersistenceReactionRepository<
       },
     );
 
+    const records = await this.find(
+      {
+        where,
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        fields: { _id: true, _parents: true, _children: true } as any,
+      },
+      options,
+    );
+    for (const record of records) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await this.cleanupHierarchyReferences((record as any)._id as string, options);
+    }
+
     return super.deleteAll(where, options);
+  }
+
+  /**
+   * Removes this record's URI from parents' `_children` arrays and
+   * children's `_parents` arrays before the record is deleted.
+   * All operations run inside the active transaction session if present.
+   */
+  protected async cleanupHierarchyReferences(
+    id: string,
+    options?: Options,
+  ): Promise<void> {
+    const record = await this.findById(
+      id as IdType,
+      {
+        fields: { _id: true, _parents: true, _children: true },
+      } as FilterExcludingWhere<E>,
+      options,
+    );
+
+    const recordUri = this.buildParentUri(id);
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const parentUri of (record as any)._parents ?? []) {
+      const parentId = (parentUri as string).split('/').pop() as string;
+      await this.removeChildReference(parentId, recordUri, options);
+    }
+
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    for (const childUri of (record as any)._children ?? []) {
+      const childId = (childUri as string).split('/').pop() as string;
+      await this.removeParentReference(childId, recordUri, options);
+    }
   }
 
   // ============================================================================
@@ -799,6 +898,7 @@ export abstract class EntityPersistenceReactionRepository<
 
   /**
    * Find child reactions of a given reaction.
+   * Uses a forward lookup on the parent's `_children` array — mirrors `findParents`.
    */
   async findChildren(
     reactionId: string,
@@ -806,19 +906,29 @@ export abstract class EntityPersistenceReactionRepository<
     sourceFilter?: Filter<E>,
     options?: Options,
   ): Promise<(E & Relations)[]> {
-    // Verify reaction exists
-    await this.findById(
+    // Throws 404 if the parent does not exist
+    const reaction = await this.findById(
       reactionId as IdType,
-      { fields: { _id: true } } as FilterExcludingWhere<E>,
+      { fields: { _children: true } } as FilterExcludingWhere<E>,
       options,
     );
 
-    const uri = this.buildParentUri(reactionId);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const children = (reaction as any)._children as string[] | undefined;
+    if (!children || children.length === 0) {
+      return [];
+    }
+
+    // Extract child IDs from the URIs
+    const childIds = children.map((uri: string) => uri.split('/').pop());
 
     const childFilter: Filter<E> = {
       ...filter,
       where: {
-        and: [{ _parents: uri }, ...(filter?.where ? [filter.where] : [])],
+        and: [
+          { _id: { inq: childIds } },
+          ...(filter?.where ? [filter.where] : []),
+        ],
       } as Where<E>,
     };
 
@@ -873,7 +983,10 @@ export abstract class EntityPersistenceReactionRepository<
         _parents: [this.buildParentUri(parentId)],
       } as DataObject<E>;
 
-      return this.create(childReaction, options);
+      const created = await this.create(childReaction, options);
+      const childUri = this.buildParentUri((created as any)._id as string);
+      await this.addChildReference(parentId, childUri, options);
+      return created;
     } catch (error) {
       this.loggingService.error(
         `${this.reactionTypeName}Repository.createChild - Error:`,
@@ -970,6 +1083,43 @@ export abstract class EntityPersistenceReactionRepository<
     const updatedFields = { ...filter.fields } as Record<string, boolean>;
     if (updatedFields._kind === false) {
       delete updatedFields._kind;
+    }
+
+    return { ...filter, fields: updatedFields as typeof filter.fields };
+  }
+
+  // LoopBack's HasMany resolver uses the foreign key to group results by parent;
+  // omitting it from a fields projection silently drops the entire included array.
+  protected forceSourceIdInclusion(
+    filter: Filter<E> | undefined,
+  ): Filter<E> | undefined {
+    if (!filter?.fields) {
+      return filter;
+    }
+
+    const fk = this.sourceIdFieldName;
+
+    if (Array.isArray(filter.fields)) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      if (!filter.fields.includes(fk as any)) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        return { ...filter, fields: [...filter.fields, fk as any] };
+      }
+
+      return filter;
+    }
+
+    const fieldEntries = Object.entries(filter.fields);
+    const hasInclusionMode = fieldEntries.some(([_, value]) => value === true);
+
+    if (hasInclusionMode) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      return { ...filter, fields: { ...filter.fields, [fk]: true } as any };
+    }
+
+    const updatedFields = { ...filter.fields } as Record<string, boolean>;
+    if (updatedFields[fk] === false) {
+      delete updatedFields[fk];
     }
 
     return { ...filter, fields: updatedFields as typeof filter.fields };
@@ -1114,5 +1264,127 @@ export abstract class EntityPersistenceReactionRepository<
    */
   protected buildParentUri(parentId: string): string {
     return `tapp://localhost/${this.uriPathSegment}/${parentId}`;
+  }
+
+  // HIERARCHY BOOKKEEPING
+
+  /**
+   * Diffs the old and new `_parents` arrays for a record and calls
+   * `addChildReference` / `removeChildReference` on each affected parent.
+   *
+   * - Added parents (in newParents but not oldParents): gain the record URI in `_children`.
+   * - Removed parents (in oldParents but not newParents): have the record URI pulled from `_children`.
+   *
+   * All operations run inside the active transaction session if present in `options`.
+   */
+  protected async syncParentChildReferences(
+    recordUri: string,
+    oldParents: string[],
+    newParents: string[],
+    options?: Options,
+  ): Promise<void> {
+    const added = newParents.filter(p => !oldParents.includes(p));
+    const removed = oldParents.filter(p => !newParents.includes(p));
+
+    for (const parentUri of added) {
+      const parentId = parentUri.split('/').pop() as string;
+      await this.addChildReference(parentId, recordUri, options);
+    }
+
+    for (const parentUri of removed) {
+      const parentId = parentUri.split('/').pop() as string;
+      await this.removeChildReference(parentId, recordUri, options);
+    }
+  }
+
+  /**
+   * Atomically adds a child URI to a parent record's `_children` array
+   * and increments `_childrenCount` by 1.
+   *
+   * Uses a native MongoDB `$addToSet` + `$inc` updateOne — bypasses all
+   * LoopBack lifecycle hooks intentionally. Does NOT touch `_version`,
+   * `_lastUpdatedDateTime`, or `_lastUpdatedBy`.
+   *
+   * The caller is responsible for verifying parent existence before calling.
+   * Runs inside the active transaction session if one is present in `options`.
+   */
+  protected async addChildReference(
+    parentId: string,
+    childUri: string,
+    options?: Options,
+  ): Promise<void> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const collection = (this.dataSource.connector as any)?.collection(
+      this.entityClass.modelName,
+    );
+    await collection.updateOne(
+      { _id: parentId },
+      {
+        $addToSet: { _children: childUri },
+        $inc: { _childrenCount: 1 },
+      },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      { session: (options as any)?.session },
+    );
+  }
+
+  /**
+   * Atomically removes a child URI from a parent record's `_children` array
+   * and decrements `_childrenCount` by 1.
+   *
+   * Uses a native MongoDB `$pull` + `$inc` updateOne — bypasses all
+   * LoopBack lifecycle hooks intentionally. Does NOT touch `_version`,
+   * `_lastUpdatedDateTime`, or `_lastUpdatedBy`.
+   *
+   * Runs inside the active transaction session if one is present in `options`.
+   */
+  protected async removeChildReference(
+    parentId: string,
+    childUri: string,
+    options?: Options,
+  ): Promise<void> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const collection = (this.dataSource.connector as any)?.collection(
+      this.entityClass.modelName,
+    );
+    await collection.updateOne(
+      { _id: parentId },
+      {
+        $pull: { _children: childUri },
+        $inc: { _childrenCount: -1 },
+      },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      { session: (options as any)?.session },
+    );
+  }
+
+  /**
+   * Atomically removes a parent URI from a child record's `_parents` array
+   * and decrements `_parentsCount` by 1.
+   *
+   * Used during deletion cleanup to remove stale parent references from
+   * child records. Uses a native MongoDB `$pull` + `$inc` updateOne.
+   * Does NOT touch `_version`, `_lastUpdatedDateTime`, or `_lastUpdatedBy`.
+   *
+   * Runs inside the active transaction session if one is present in `options`.
+   */
+  protected async removeParentReference(
+    childId: string,
+    parentUri: string,
+    options?: Options,
+  ): Promise<void> {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const collection = (this.dataSource.connector as any)?.collection(
+      this.entityClass.modelName,
+    );
+    await collection.updateOne(
+      { _id: childId },
+      {
+        $pull: { _parents: parentUri },
+        $inc: { _parentsCount: -1 },
+      },
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      { session: (options as any)?.session },
+    );
   }
 }
